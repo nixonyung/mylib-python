@@ -4,27 +4,32 @@ import reprlib
 import sys
 import textwrap
 import threading
-from collections.abc import Awaitable, Generator, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    Awaitable,
+    Iterable,
+    Iterator,
+    Sized,
+)
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, Literal, overload
+from typing import Any, ClassVar, Literal, TypedDict, Unpack, overload, override
 
 from devtools import PrettyFormat, debug, sformat
 from pydantic import ValidationError
 from pygments import highlight
 from pygments.formatters import Terminal256Formatter
-from pygments.lexers import PythonTracebackLexer
-from tqdm import tqdm as _tqdm
-from tqdm.contrib.logging import logging_redirect_tqdm
+from pygments.lexers.python import PythonTracebackLexer
 
-from .pydantic import format_json
-
-__all__ = [
-    "LogLevel",
-    "Logger",
-    "get_logger",
-]
+from ..pydantic import format_json
+from ._progress_bar import (
+    _ProgressBar,
+    _ProgressScaleMode,
+    _ProgressUnit,
+)
+from .ansi import ANSI_CLEAR_DOWN, ANSI_CURSOR_UP
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -40,9 +45,16 @@ _STANDARD_RECORD_KEYS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).
     "asctime",
 }
 
+_REPR = reprlib.Repr(maxstring=40, maxother=40, maxlist=4, maxdict=3, maxtuple=4)
+
 
 class Logger(logging.Logger, logging.Formatter):
-    _repr = reprlib.Repr(maxstring=40, maxother=40, maxlist=4, maxdict=3, maxtuple=4)
+    _log_uncaught_exceptions_installed: ClassVar = False
+
+    _color: bool
+    _json_logs: bool
+    _indent_size: int
+    _pp: PrettyFormat
 
     def __init__(self, name: str) -> None:
         logging.Logger.__init__(self, name)
@@ -50,18 +62,55 @@ class Logger(logging.Logger, logging.Formatter):
         self.disabled = True
         self.propagate = False
 
-        self._color = False
-        self._json_logs = False
-        self._indent_size = 4
-        self._pp = PrettyFormat(indent_step=4, width=80)
-        self._redirect_depth = 0
-
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(self)
         self.addHandler(handler)
 
+    def _configure(
+        self,
+        *,
+        level: LogLevel,
+        log_uncaught_exceptions: bool,
+        color: bool,
+        json_logs: bool,
+        indent_size: int,
+        width: int,
+    ) -> None:
+        self._color = color
+        self._json_logs = json_logs
+        self._indent_size = indent_size
+        self._pp = PrettyFormat(indent_step=indent_size, width=width)
+
+        self.disabled = False
+        self.setLevel(level)
+
+        if log_uncaught_exceptions:
+            self._log_uncaught_exceptions()
+
+    @override
+    def callHandlers(self, record: logging.LogRecord) -> None:
+        with _ProgressBar._lock:
+            if n := len(_ProgressBar._active):
+                # Wipe all active bars from top to bottom before emitting log record
+                if n > 1:
+                    sys.stderr.write(ANSI_CURSOR_UP.format(n - 1))
+                sys.stderr.write(ANSI_CLEAR_DOWN)
+                sys.stderr.flush()
+
+            try:
+                super().callHandlers(record)
+            finally:
+                if n:
+                    # Re-render all active bars below the newly emitted log message
+                    for i, bar in enumerate(_ProgressBar._active):
+                        bar._render()
+                        if i < n - 1:
+                            sys.stderr.write("\n")
+                    sys.stderr.flush()
+
     # region Formatter methods
 
+    @override
     def formatException(
         self,
         ei: tuple[type[BaseException], BaseException, TracebackType | None]
@@ -72,6 +121,7 @@ class Logger(logging.Logger, logging.Formatter):
             return tb
         return highlight(tb, PythonTracebackLexer(), Terminal256Formatter()).rstrip("\n")
 
+    @override
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created)
         exc = record.exc_info[1] if record.exc_info else None
@@ -129,7 +179,7 @@ class Logger(logging.Logger, logging.Formatter):
                             f': {e["message"]}'
                             f' {
                                 sformat(
-                                    f"({e['type']}, input={self._repr.repr(e['input'])})"
+                                    f"({e['type']}, input={_REPR.repr(e['input'])})"
                                     if "input" in e
                                     else f"({e['type']})",
                                     sformat.dim,
@@ -211,68 +261,74 @@ class Logger(logging.Logger, logging.Formatter):
 
     # region progress bar methods
 
-    # fmt: off
-    @overload
-    def _pbar[T](self,
-        iterable: Iterable[T], desc: str | None = None, *, total: float | None = None, **kwargs: Any
-    ) -> AbstractContextManager[_tqdm[T]]: ...
-    @overload
-    def _pbar(self,
-        iterable: None = None, desc: str | None = None, *, total: float | None = None, **kwargs: Any
-    ) -> AbstractContextManager[_tqdm[None]]: ...
-    # fmt: on
+    class _ProgressBarOptions(TypedDict, total=False):
+        # desc: str | None  # explicitly put as positional argument
+        # total: float | None  # only make available in `progress_bar`
+        # initial: float  # only make available in `progress_bar`
+        unit: _ProgressUnit
+        scale: _ProgressScaleMode | None
+        smoothing: float
+        mininterval: float
+        # color: bool = False  # handled by Logger
+        keep: bool
+        disable: bool
 
-    @contextmanager
-    def _pbar[T](
+    def _progress_disabled(self, disabled: bool | None) -> bool:
+        return disabled or self._json_logs or not self.isEnabledFor(logging.INFO)
+
+    @staticmethod
+    def _infer_total(iterable: object) -> int | None:
+        return len(iterable) if isinstance(iterable, Sized) else None
+
+    def progress_bar(
         self,
-        iterable: Iterable[T] | None = None,
         desc: str | None = None,
-        *,
         total: float | None = None,
-        **kwargs: Any,
-    ) -> Generator[_tqdm[Any]]:
-        with logging_redirect_tqdm(loggers=[self]) if self._redirect_depth == 0 else nullcontext():
-            self._redirect_depth += 1
+        *,
+        initial: float = 0,
+        **kwargs: Unpack[_ProgressBarOptions],
+    ) -> _ProgressBar:
+        kwargs["disable"] = self._progress_disabled(kwargs.get("disable"))
 
-            try:
-                with _tqdm(
-                    iterable,
-                    desc=desc,
-                    total=total,
-                    **(
-                        {
-                            "bar_format": (
-                                f"{sformat(datetime.now().strftime('%X'), sformat.dim, apply=self._color)}"
-                                f" [{sformat('INFO', sformat.green, sformat.bold, apply=self._color)}]"
-                                f" {sformat('{l_bar}{bar:24}{r_bar}', sformat.dim, apply=self._color)}"
-                            ),
-                            "disable": self._json_logs or not self.isEnabledFor(logging.INFO),
-                        }
-                        | kwargs
-                    ),
-                ) as pbar:
-                    yield pbar
-            finally:
-                self._redirect_depth -= 1
+        return _ProgressBar(
+            desc=desc,
+            total=total,
+            initial=initial,
+            color=self._color,
+            **kwargs,
+        )
 
     def progress[T](
         self,
         iterable: Iterable[T],
         desc: str | None = None,
-        **kwargs: Any,
+        **kwargs: Unpack[_ProgressBarOptions],
     ) -> Iterator[T]:
-        with self._pbar(iterable, desc=desc, **kwargs) as pbar:
-            yield from pbar
+        with self.progress_bar(
+            desc,
+            total=self._infer_total(iterable),
+            **kwargs,
+        ) as pbar:
+            for item in iterable:
+                yield item
 
-    @contextmanager
-    def progress_bar(
+                pbar.update()
+
+    async def aprogress[T](
         self,
+        iterable: AsyncIterable[T],
         desc: str | None = None,
-        total: float | None = None,
-        **kwargs: Any,
-    ) -> Generator[_tqdm[None]]:
-        with self._pbar(desc=desc, total=total, **kwargs) as pbar:
-            yield pbar
+        **kwargs: Unpack[_ProgressBarOptions],
+    ) -> AsyncGenerator[T]:
+        with self.progress_bar(
+            desc,
+            total=self._infer_total(iterable),
+            **kwargs,
+        ) as pbar:
+            async for item in iterable:
+                yield item
+
+                pbar.update()
 
     # fmt: off
     @overload
@@ -302,7 +358,7 @@ class Logger(logging.Logger, logging.Formatter):
             return []
 
         with (
-            self._pbar(desc=progress_desc, total=len(coros))
+            self.progress_bar(desc=progress_desc, total=len(coros))
             if progress_desc is not None
             else nullcontext()
         ) as pbar:
@@ -322,83 +378,50 @@ class Logger(logging.Logger, logging.Formatter):
 
     # endregion
 
+    def _log_uncaught_exceptions(self) -> None:
+        if self._log_uncaught_exceptions_installed:
+            return
+        Logger._log_uncaught_exceptions_installed = True
 
-_HOOKS_INSTALLED = False
+        def handle_exception(
+            exc_type: type[BaseException],
+            exc_value: BaseException,
+            exc_traceback: TracebackType | None,
+        ) -> None:
+            # ignore Ctrl-C interrupts (delegate to default Python handler)
+            if issubclass(exc_type, KeyboardInterrupt):
+                sys.__excepthook__(exc_type, exc_value, exc_traceback)
+            # format Pydantic ValidationError without stack trace
+            elif isinstance(exc_value, ValidationError):
+                self.error("", exc_info=(exc_type, exc_value, exc_traceback))
+            else:
+                self.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
 
+        sys.excepthook = handle_exception
+        threading.excepthook = lambda args: handle_exception(
+            args.exc_type,
+            args.exc_value or args.exc_type(),
+            args.exc_traceback,
+        )
 
-def _log_uncaught_exceptions(log: Logger) -> None:
-    global _HOOKS_INSTALLED
-    if _HOOKS_INSTALLED:
-        return
-    _HOOKS_INSTALLED = True
+        def handle_asyncio_exception(
+            loop: asyncio.AbstractEventLoop, context: dict[str, Any]
+        ) -> None:
+            if (exc := context.get("exception")) is not None:
+                handle_exception(type(exc), exc, exc.__traceback__)
+            else:
+                self.critical(context.get("message", "Uncaught asyncio exception"))
 
-    def handle_exception(
-        exc_type: type[BaseException],
-        exc_value: BaseException,
-        exc_traceback: TracebackType | None,
-    ) -> None:
-        # ignore Ctrl-C interrupts (delegate to default Python handler)
-        if issubclass(exc_type, KeyboardInterrupt):
-            sys.__excepthook__(exc_type, exc_value, exc_traceback)
-        # format Pydantic ValidationError without stack trace
-        elif isinstance(exc_value, ValidationError):
-            log.error("", exc_info=(exc_type, exc_value, exc_traceback))
-        else:
-            log.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
+        try:
+            asyncio.get_running_loop().set_exception_handler(handle_asyncio_exception)
+        except RuntimeError:
+            pass
 
-    sys.excepthook = handle_exception
-    threading.excepthook = lambda args: handle_exception(
-        args.exc_type,
-        args.exc_value or args.exc_type(),
-        args.exc_traceback,
-    )
+        orig_new_event_loop = asyncio.new_event_loop
 
-    def handle_asyncio_exception(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
-        if (exc := context.get("exception")) is not None:
-            handle_exception(type(exc), exc, exc.__traceback__)
-        else:
-            log.critical(context.get("message", "Uncaught asyncio exception"))
+        def patched_new_event_loop() -> asyncio.AbstractEventLoop:
+            loop = orig_new_event_loop()
+            loop.set_exception_handler(handle_asyncio_exception)
+            return loop
 
-    try:
-        asyncio.get_running_loop().set_exception_handler(handle_asyncio_exception)
-    except RuntimeError:
-        pass
-
-    orig_new_event_loop = asyncio.new_event_loop
-
-    def patched_new_event_loop() -> asyncio.AbstractEventLoop:
-        loop = orig_new_event_loop()
-        loop.set_exception_handler(handle_asyncio_exception)
-        return loop
-
-    asyncio.new_event_loop = patched_new_event_loop
-
-
-_log = Logger(__package__ or __name__)
-
-
-def get_logger(
-    level: LogLevel = "DEBUG",
-    *,
-    log_uncaught_exceptions: bool = True,
-    color: bool | None = None,
-    json_logs: bool | None = None,
-    indent_size: int = 4,
-    width: int = 80,
-) -> Logger:
-    is_tty = bool(sys.stderr.isatty())
-    json_logs = json_logs if json_logs is not None else not is_tty
-    color = color if color is not None else is_tty and not json_logs
-
-    _log._color = color
-    _log._json_logs = json_logs
-    _log._indent_size = indent_size
-    _log._pp = PrettyFormat(indent_step=indent_size, width=width)
-
-    _log.disabled = False
-    _log.setLevel(level)
-
-    if log_uncaught_exceptions:
-        _log_uncaught_exceptions(_log)
-
-    return _log
+        asyncio.new_event_loop = patched_new_event_loop
