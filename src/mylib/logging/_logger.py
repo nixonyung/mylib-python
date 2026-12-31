@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any, ClassVar, Literal, TypedDict, Unpack, cast, overload, override
 
+import pydantic
+import rich.traceback
 from devtools import PrettyFormat, debug
 from pydantic import ValidationError
 
@@ -88,6 +90,11 @@ class Logger(logging.Logger, logging.Formatter):
 
         if log_uncaught_exceptions:
             self._log_uncaught_exceptions()
+
+        rich.traceback.install(
+            suppress=[pydantic],
+            show_locals=False,
+        )
 
     @override
     def callHandlers(self, record: logging.LogRecord) -> None:

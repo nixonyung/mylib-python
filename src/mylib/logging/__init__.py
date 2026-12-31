@@ -1,7 +1,5 @@
 import sys
 
-from devtools import PrettyFormat
-
 from ._logger import Logger, LogLevel
 
 __all__ = [

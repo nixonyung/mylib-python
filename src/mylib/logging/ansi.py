@@ -1,13 +1,31 @@
 import re
-from typing import ClassVar, Literal
+from typing import Literal
 
 from devtools import sformat
 from devtools.ansi import Style
+
+type _Color = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+# the standard ECMA-48 CSI pattern
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+_COLOR_CODES: dict[_Color, int] = {
+    "black": 30,
+    "red": 31,
+    "green": 32,
+    "yellow": 33,
+    "blue": 34,
+    "magenta": 35,
+    "cyan": 36,
+    "white": 37,
+}
 
 
 class ANSI:
     CLEAR_LINE = "\r\x1b[K"
     CLEAR_DOWN = "\r\x1b[J"
+
+    type Color = _Color
 
     @staticmethod
     def cursor_up(n: int = 1) -> str:
@@ -17,46 +35,26 @@ class ANSI:
     def cursor_down(n: int = 1) -> str:
         return f"\x1b[{n}B" if n > 0 else ""
 
-    # the standard ECMA-48 CSI pattern
-    _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-
     @staticmethod
     def strip(value: str) -> str:
-        return ANSI._ANSI_RE.sub("", value)
-
-    Color = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+        return _ANSI_RE.sub("", value)
 
     class Styler:
-        _COLOR_CODES: ClassVar[dict[ANSI.Color, int]] = {
-            "black": 30,
-            "red": 31,
-            "green": 32,
-            "yellow": 33,
-            "blue": 34,
-            "magenta": 35,
-            "cyan": 36,
-            "white": 37,
-        }
-
         def __init__(self, enabled: bool = True) -> None:
             self.enabled = enabled
 
+        # fmt: off
         def __call__(
             self,
-            text: str | None,
-            color: ANSI.Color | None = None,
+            text: str | None,           color: _Color | None = None,
             *,
-            bright: bool = False,
-            bold: bool = False,
-            dim: bool = False,
-            italic: bool = False,
-            underline: bool = False,
-            blink: bool = False,
-            reverse: bool = False,
-            strike_through: bool = False,
+            bright: bool = False,       dim: bool = False,
+            bold: bool = False,         italic: bool = False,       underline: bool = False,    strike_through: bool = False,
+            blink: bool = False,        reverse: bool = False,
         ) -> str:
+        # fmt: on
             if not self.enabled or not text:
-                return ""
+                return text or ""
 
             flags = (
                 (bold, sformat.bold),
@@ -70,6 +68,6 @@ class ANSI:
 
             styles: list[Style | int | str] = [code for active, code in flags if active]
             if color is not None:
-                styles.append(self._COLOR_CODES[color] + (60 if bright else 0))
+                styles.append(_COLOR_CODES[color] + (60 if bright else 0))
 
             return sformat(text, *styles, apply=True) if styles else text
