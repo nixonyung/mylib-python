@@ -1,9 +1,11 @@
 import asyncio
+import inspect
 import logging
 import reprlib
 import sys
 import textwrap
 import threading
+import traceback
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -15,30 +17,28 @@ from collections.abc import (
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any, ClassVar, Literal, TypedDict, Unpack, overload, override
+from typing import Any, ClassVar, Literal, TypedDict, Unpack, cast, overload, override
 
-from devtools import PrettyFormat, debug, sformat
+from devtools import PrettyFormat, debug
 from pydantic import ValidationError
-from pygments import highlight
-from pygments.formatters import Terminal256Formatter
-from pygments.lexers.python import PythonTracebackLexer
 
+from ..formatting import surround
 from ..pydantic import format_json
 from ._progress_bar import (
     _ProgressBar,
     _ProgressScaleMode,
     _ProgressUnit,
 )
-from .ansi import ANSI_CLEAR_DOWN, ANSI_CURSOR_UP
+from .ansi import ANSI
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
-_LEVEL_STYLES = {
-    "DEBUG": "\033[1;36m",  # bold cyan
-    "INFO": "\033[1;32m",  # bold green
-    "WARNING": "\033[1;33m",  # bold yellow
-    "ERROR": "\033[1;31m",  # bold red
-    "CRITICAL": "\033[1;31m",  # bold red
+_LEVEL_COLORS: dict[LogLevel, ANSI.Color] = {
+    "DEBUG": "cyan",
+    "INFO": "green",
+    "WARNING": "yellow",
+    "ERROR": "red",
+    "CRITICAL": "red",
 }
 _STANDARD_RECORD_KEYS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
     "message",
@@ -55,6 +55,7 @@ class Logger(logging.Logger, logging.Formatter):
     _json_logs: bool
     _indent_size: int
     _pp: PrettyFormat
+    _styler: ANSI.Styler
 
     def __init__(self, name: str) -> None:
         logging.Logger.__init__(self, name)
@@ -80,6 +81,7 @@ class Logger(logging.Logger, logging.Formatter):
         self._json_logs = json_logs
         self._indent_size = indent_size
         self._pp = PrettyFormat(indent_step=indent_size, width=width)
+        self._styler = ANSI.Styler(enabled=color)
 
         self.disabled = False
         self.setLevel(level)
@@ -93,8 +95,8 @@ class Logger(logging.Logger, logging.Formatter):
             if n := len(_ProgressBar._active):
                 # Wipe all active bars from top to bottom before emitting log record
                 if n > 1:
-                    sys.stderr.write(ANSI_CURSOR_UP.format(n - 1))
-                sys.stderr.write(ANSI_CLEAR_DOWN)
+                    sys.stderr.write(ANSI.cursor_up(n - 1))
+                sys.stderr.write(ANSI.CLEAR_DOWN)
                 sys.stderr.flush()
 
             try:
@@ -116,10 +118,29 @@ class Logger(logging.Logger, logging.Formatter):
         ei: tuple[type[BaseException], BaseException, TracebackType | None]
         | tuple[None, None, None],
     ) -> str:
-        tb = super().formatException(ei)
-        if not self._color:
-            return tb
-        return highlight(tb, PythonTracebackLexer(), Terminal256Formatter()).rstrip("\n")
+        # tb = super().formatException(ei)
+
+        # return (
+        #     highlight(tb, PythonTracebackLexer(), Terminal256Formatter()).rstrip("\n")
+        #     if self._color
+        #     else tb
+        # )
+
+        exc_type, exc_value, exc_tb = ei
+        if exc_type is None or exc_value is None:
+            return ""
+
+        kwargs: dict[str, Any] = (
+            {"colorize": True}
+            if (
+                self._color
+                and "colorize" in inspect.signature(traceback.format_exception).parameters
+            )
+            else {}
+        )
+        return "".join(traceback.format_exception(exc_type, exc_value, exc_tb, **kwargs)).rstrip(
+            "\n"
+        )
 
     @override
     def format(self, record: logging.LogRecord) -> str:
@@ -157,33 +178,35 @@ class Logger(logging.Logger, logging.Formatter):
 
             return format_json(payload, indent=None).decode()
         else:
-            kv = " ".join(
-                f"{sformat(k, sformat.cyan, apply=self._color)}={v!r}" for k, v in extra.items()
-            )
+            kv = " ".join(f"{self._styler(k, 'cyan')}={v!r}" for k, v in extra.items())
             line = (
-                f"{sformat(ts.strftime('%X'), sformat.dim, apply=self._color)}"
-                f" [{
-                    f'{lvl_style}{record.levelname}\033[0m'
-                    if self._color and (lvl_style := _LEVEL_STYLES.get(record.levelname, ''))
-                    else record.levelname
-                }]"
-                f" {msg}"
-                f"{f' {kv}' if kv else ''}"
+                f"{self._styler(ts.strftime('%X'), dim=True)}"
+                f"{
+                    surround(
+                        self._styler(
+                            record.levelname,
+                            _LEVEL_COLORS.get(cast(LogLevel, record.levelname)),
+                            bold=True,
+                        ),
+                        ' [',
+                        ']',
+                    )
+                }"
+                f"{surround(msg, ' ')}"
+                f"{surround(kv, ' ')}"
             )
 
             if validation_errs is not None:
                 line = f"{line}\n{
                     textwrap.indent(
                         '\n'.join(
-                            f'{sformat(e["field"], sformat.cyan, apply=self._color)}'
-                            f': {e["message"]}'
-                            f' {
-                                sformat(
+                            f'{self._styler(e["field"], "cyan")}: {e["message"]} '
+                            f'{
+                                self._styler(
                                     f"({e['type']}, input={_REPR.repr(e['input'])})"
                                     if "input" in e
                                     else f"({e['type']})",
-                                    sformat.dim,
-                                    apply=self._color,
+                                    dim=True,
                                 )
                             }'
                             for e in validation_errs
@@ -235,16 +258,12 @@ class Logger(logging.Logger, logging.Formatter):
                     },
                 )
             else:
-                header = sformat(location, sformat.dim, apply=self._color)
+                header = self._styler(location, dim=True)
                 self.debug(
                     f"{header}\n{
                         textwrap.indent(
                             '\n'.join(
-                                f'{
-                                    f"{sformat(arg.name, sformat.cyan, apply=self._color)}: "
-                                    if arg.name
-                                    else ""
-                                }'
+                                f'{surround(self._styler(arg.name, "cyan"), "", ": ")}'
                                 f'{self._pp(arg.value, highlight=self._color)}'
                                 for arg in out.arguments
                             ),

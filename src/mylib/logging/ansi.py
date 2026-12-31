@@ -1,78 +1,75 @@
 import re
-from typing import Literal
+from typing import ClassVar, Literal
 
 from devtools import sformat
-
-# Cursor & erase sequences
-ANSI_CLEAR_LINE = "\r\x1b[K"
-ANSI_CLEAR_DOWN = "\r\x1b[J"
-ANSI_CURSOR_UP = "\x1b[{}A"
-ANSI_CURSOR_DOWN = "\x1b[{}B"
+from devtools.ansi import Style
 
 
-AnsiColor = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+class ANSI:
+    CLEAR_LINE = "\r\x1b[K"
+    CLEAR_DOWN = "\r\x1b[J"
 
-_COLOR_CODES: dict[AnsiColor, int] = {
-    "black": 30,
-    "red": 31,
-    "green": 32,
-    "yellow": 33,
-    "blue": 34,
-    "magenta": 35,
-    "cyan": 36,
-    "white": 37,
-}
+    @staticmethod
+    def cursor_up(n: int = 1) -> str:
+        return f"\x1b[{n}A" if n > 0 else ""
 
+    @staticmethod
+    def cursor_down(n: int = 1) -> str:
+        return f"\x1b[{n}B" if n > 0 else ""
 
-class Styler:
-    def __init__(self, enabled: bool = True) -> None:
-        self.enabled = enabled
+    # the standard ECMA-48 CSI pattern
+    _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
-    def __call__(
-        self,
-        text: str,
-        color: AnsiColor | None = None,
-        *,
-        bright: bool = False,
-        bold: bool = False,
-        dim: bool = False,
-        italic: bool = False,
-        underline: bool = False,
-        blink: bool = False,
-        reverse: bool = False,
-        strike_through: bool = False,
-    ) -> str:
-        if not self.enabled:
-            return text
+    @staticmethod
+    def strip(value: str) -> str:
+        return ANSI._ANSI_RE.sub("", value)
 
-        styles: list[int] = []
-        if bold:
-            styles.append(sformat.bold)
-        if dim:
-            styles.append(sformat.dim)
-        if italic:
-            styles.append(sformat.italic)
-        if underline:
-            styles.append(sformat.underline)
-        if blink:
-            styles.append(sformat.blink)
-        if reverse:
-            styles.append(sformat.reverse)
-        if strike_through:
-            styles.append(sformat.strike_through)
-        if color is not None:
-            code = _COLOR_CODES[color] + (60 if bright else 0)
-            styles.append(code)
+    Color = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
 
-        if not styles:
-            return text
+    class Styler:
+        _COLOR_CODES: ClassVar[dict[ANSI.Color, int]] = {
+            "black": 30,
+            "red": 31,
+            "green": 32,
+            "yellow": 33,
+            "blue": 34,
+            "magenta": 35,
+            "cyan": 36,
+            "white": 37,
+        }
 
-        return sformat(text, *styles, apply=True)
+        def __init__(self, enabled: bool = True) -> None:
+            self.enabled = enabled
 
+        def __call__(
+            self,
+            text: str | None,
+            color: ANSI.Color | None = None,
+            *,
+            bright: bool = False,
+            bold: bool = False,
+            dim: bool = False,
+            italic: bool = False,
+            underline: bool = False,
+            blink: bool = False,
+            reverse: bool = False,
+            strike_through: bool = False,
+        ) -> str:
+            if not self.enabled or not text:
+                return ""
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mKJAB]")
+            flags = (
+                (bold, sformat.bold),
+                (dim, sformat.dim),
+                (italic, sformat.italic),
+                (underline, sformat.underline),
+                (blink, sformat.blink),
+                (reverse, sformat.reverse),
+                (strike_through, sformat.strike_through),
+            )
 
+            styles: list[Style | int | str] = [code for active, code in flags if active]
+            if color is not None:
+                styles.append(self._COLOR_CODES[color] + (60 if bright else 0))
 
-def strip_ansi(value: str) -> str:
-    """Remove ANSI SGR, erase, and cursor escape sequences from text."""
-    return _ANSI_RE.sub("", value)
+            return sformat(text, *styles, apply=True) if styles else text

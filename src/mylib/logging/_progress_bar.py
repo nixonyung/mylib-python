@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from typing import Any, ClassVar, Literal, Self
 
-from .ansi import ANSI_CLEAR_LINE, ANSI_CURSOR_DOWN, ANSI_CURSOR_UP, Styler, strip_ansi
+from .ansi import ANSI
 
 _BLOCKS = " ▏▎▍▌▋▊▉█"
 
@@ -43,7 +43,7 @@ class _ProgressBar:
         self.keep = keep
         self.disable = disable or not bool(sys.stderr.isatty())
 
-        self._style = Styler(enabled=self.color)
+        self._styler = ANSI.Styler(enabled=self.color)
         self._postfix = ""
         self._curr_iter: float = initial
         self._prev_iter: float = initial
@@ -74,10 +74,10 @@ class _ProgressBar:
         offset = len(cls._active) - 1 - pos
         if offset > 0:
             sys.stderr.write(
-                f"{ANSI_CURSOR_UP.format(offset)}{ANSI_CLEAR_LINE}{ANSI_CURSOR_DOWN.format(offset)}\r"
+                f"{ANSI.cursor_up(offset)}{ANSI.CLEAR_LINE}{ANSI.cursor_down(offset)}\r"
             )
         else:
-            sys.stderr.write(ANSI_CLEAR_LINE)
+            sys.stderr.write(ANSI.CLEAR_LINE)
 
     def __exit__(self, *_: object) -> None:
         if self.disable:
@@ -161,7 +161,7 @@ class _ProgressBar:
     @classmethod
     def _visible_len(cls, s: str) -> int:
         # Strip ANSI escape codes to measure actual printed column width
-        return len(strip_ansi(s))
+        return len(ANSI.strip(s))
 
     def _format_num(self, num: float, *, decimals: int = 0) -> str:
         if self.scale is not None:
@@ -201,8 +201,8 @@ class _ProgressBar:
         elapsed_str = self._format_time(elapsed)
 
         prefix = (
-            f"{self._style(datetime.now().strftime('%X'), dim=True)}"
-            f" [{self._style('INFO', 'green', bold=True)}] "
+            f"{self._styler(datetime.now().strftime('%X'), dim=True)}"
+            f" [{self._styler('INFO', 'green', bold=True)}] "
         )
         desc_part = f"{self.desc}: " if self.desc else ""
         postfix_part = f", {self._postfix}" if self._postfix else ""
@@ -234,7 +234,7 @@ class _ProgressBar:
         max_body = max(width - self._visible_len(prefix) - 1, 10)
         if len(body) > max_body:
             body = body[: max_body - 1] + "…"
-        return f"{prefix}{self._style(body, dim=True)}"
+        return f"{prefix}{self._styler(body, dim=True)}"
 
     def _render(self) -> None:
         with self._lock:
@@ -248,8 +248,8 @@ class _ProgressBar:
             offset = len(self._active) - 1 - self._pos
             if offset > 0:
                 sys.stderr.write(
-                    f"{ANSI_CURSOR_UP.format(offset)}{ANSI_CLEAR_LINE}{line}{ANSI_CURSOR_DOWN.format(offset)}\r"
+                    f"{ANSI.cursor_up(offset)}{ANSI.CLEAR_LINE}{line}{ANSI.cursor_down(offset)}\r"
                 )
             else:
-                sys.stderr.write(f"{ANSI_CLEAR_LINE}{line}")
+                sys.stderr.write(f"{ANSI.CLEAR_LINE}{line}")
             sys.stderr.flush()
