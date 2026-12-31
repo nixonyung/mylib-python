@@ -1,11 +1,14 @@
+import ast
 import asyncio
+import functools
 import inspect
+import io
 import logging
+import os
 import reprlib
+import site
 import sys
 import textwrap
-import threading
-import traceback
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -16,13 +19,13 @@ from collections.abc import (
 )
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from types import TracebackType
-from typing import Any, ClassVar, Literal, TypedDict, Unpack, cast, overload, override
+from types import FrameType
+from typing import Any, Literal, TypedDict, Unpack, cast, overload, override
 
-import pydantic
 import rich.traceback
-from devtools import PrettyFormat, debug
 from pydantic import ValidationError
+from rich.console import Console
+from rich.pretty import Pretty, pretty_repr
 
 from ..formatting import surround
 from ..pydantic import format_json
@@ -50,13 +53,56 @@ _STANDARD_RECORD_KEYS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).
 _REPR = reprlib.Repr(maxstring=40, maxother=40, maxlist=4, maxdict=3, maxtuple=4)
 
 
-class Logger(logging.Logger, logging.Formatter):
-    _log_uncaught_exceptions_installed: ClassVar = False
+@functools.lru_cache(maxsize=64)
+def _parse_file_ast(filename: str) -> ast.Module | None:
+    try:
+        with open(filename, "rb") as f:
+            return ast.parse(f.read(), filename=filename)
+    except OSError, SyntaxError:
+        return None
 
+
+@functools.lru_cache(maxsize=256)
+def _lookup_call_arg_names(
+    filename: str,
+    span: tuple[int | None, int | None, int | None, int | None],
+    num_args: int,
+) -> tuple[str | None, ...]:
+    tree = _parse_file_ast(filename)
+    if tree is None:
+        return (None,) * num_args
+
+    lineno, end_lineno, col_offset, end_col_offset = span
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and len(node.args) == num_args
+            and node.lineno == lineno
+            and node.end_lineno == end_lineno
+            and node.col_offset == col_offset
+            and node.end_col_offset == end_col_offset
+        ):
+            return tuple(
+                None if isinstance(arg, ast.Constant) else ast.unparse(arg) for arg in node.args
+            )
+    return (None,) * num_args
+
+
+def _extract_call_arg_names(frame: FrameType, num_args: int) -> tuple[str | None, ...]:
+    if num_args == 0:
+        return ()
+    positions = tuple(frame.f_code.co_positions())
+    idx = frame.f_lasti // 2
+    if idx >= len(positions):
+        return (None,) * num_args
+    return _lookup_call_arg_names(frame.f_code.co_filename, positions[idx], num_args)
+
+
+class Logger(logging.Logger, logging.Formatter):
     _color: bool
     _json_logs: bool
     _indent_size: int
-    _pp: PrettyFormat
+    _width: int
     _styler: ANSI.Styler
 
     def __init__(self, name: str) -> None:
@@ -73,7 +119,6 @@ class Logger(logging.Logger, logging.Formatter):
         self,
         *,
         level: LogLevel,
-        log_uncaught_exceptions: bool,
         color: bool,
         json_logs: bool,
         indent_size: int,
@@ -82,19 +127,27 @@ class Logger(logging.Logger, logging.Formatter):
         self._color = color
         self._json_logs = json_logs
         self._indent_size = indent_size
-        self._pp = PrettyFormat(indent_step=indent_size, width=width)
+        self._width = width
         self._styler = ANSI.Styler(enabled=color)
 
         self.disabled = False
         self.setLevel(level)
 
-        if log_uncaught_exceptions:
-            self._log_uncaught_exceptions()
-
-        rich.traceback.install(
-            suppress=[pydantic],
-            show_locals=False,
+        self._console = Console(
+            file=io.StringIO(),
+            width=width,
+            force_terminal=True,
+            color_system="standard",
         )
+
+        if color and not json_logs:
+            suppress: list[str] = [
+                p for p in (*site.getsitepackages(), site.getusersitepackages()) if os.path.isdir(p)
+            ]
+            rich.traceback.install(
+                suppress=suppress,
+                show_locals=False,
+            )
 
     @override
     def callHandlers(self, record: logging.LogRecord) -> None:
@@ -119,35 +172,13 @@ class Logger(logging.Logger, logging.Formatter):
 
     # region Formatter methods
 
-    @override
-    def formatException(
-        self,
-        ei: tuple[type[BaseException], BaseException, TracebackType | None]
-        | tuple[None, None, None],
-    ) -> str:
-        # tb = super().formatException(ei)
-
-        # return (
-        #     highlight(tb, PythonTracebackLexer(), Terminal256Formatter()).rstrip("\n")
-        #     if self._color
-        #     else tb
-        # )
-
-        exc_type, exc_value, exc_tb = ei
-        if exc_type is None or exc_value is None:
-            return ""
-
-        kwargs: dict[str, Any] = (
-            {"colorize": True}
-            if (
-                self._color
-                and "colorize" in inspect.signature(traceback.format_exception).parameters
-            )
-            else {}
-        )
-        return "".join(traceback.format_exception(exc_type, exc_value, exc_tb, **kwargs)).rstrip(
-            "\n"
-        )
+    def _pretty(self, value: object) -> str:
+        if not self._color:
+            return pretty_repr(value, indent_size=self._indent_size, max_width=self._width)
+        renderable = Pretty(value, indent_size=self._indent_size)
+        with self._console.capture() as capture:
+            self._console.print(renderable, end="")
+        return capture.get()
 
     @override
     def format(self, record: logging.LogRecord) -> str:
@@ -251,16 +282,23 @@ class Logger(logging.Logger, logging.Formatter):
 
     def inspect(self, *args: Any) -> Any:
         if self.isEnabledFor(logging.DEBUG):
-            out = debug.format(*args, frame_depth_=3)
-            location = f"{out.filename}:{out.lineno}"
+            frame = inspect.currentframe()
+            caller = frame.f_back if frame is not None else None
+            if caller is not None:
+                filename = os.path.relpath(caller.f_code.co_filename)
+                location = f"{filename}:{caller.f_lineno}"
+                names = _extract_call_arg_names(caller, len(args))
+            else:
+                location = "<unknown>:0"
+                names = (None,) * len(args)
 
             if self._json_logs:
                 self.debug(
                     location,
                     extra={
                         "inspect": {
-                            arg.name or f"arg{i}": arg.value
-                            for i, arg in enumerate(out.arguments, start=1)
+                            name or f"arg{i}": val
+                            for i, (name, val) in enumerate(zip(names, args, strict=True), start=1)
                         }
                     },
                 )
@@ -270,14 +308,14 @@ class Logger(logging.Logger, logging.Formatter):
                     f"{header}\n{
                         textwrap.indent(
                             '\n'.join(
-                                f'{surround(self._styler(arg.name, "cyan"), "", ": ")}'
-                                f'{self._pp(arg.value, highlight=self._color)}'
-                                for arg in out.arguments
+                                f'{surround(self._styler(name, "cyan"), "", ": ")}'
+                                f'{self._pretty(val)}'
+                                for name, val in zip(names, args, strict=True)
                             ),
                             ' ' * self._indent_size,
                         )
                     }"
-                    if out.arguments
+                    if args
                     else header
                 )
 
@@ -403,51 +441,3 @@ class Logger(logging.Logger, logging.Formatter):
         return tuple(results) if 1 <= len(results) <= 6 else results
 
     # endregion
-
-    def _log_uncaught_exceptions(self) -> None:
-        if self._log_uncaught_exceptions_installed:
-            return
-        Logger._log_uncaught_exceptions_installed = True
-
-        def handle_exception(
-            exc_type: type[BaseException],
-            exc_value: BaseException,
-            exc_traceback: TracebackType | None,
-        ) -> None:
-            # ignore Ctrl-C interrupts (delegate to default Python handler)
-            if issubclass(exc_type, KeyboardInterrupt):
-                sys.__excepthook__(exc_type, exc_value, exc_traceback)
-            # format Pydantic ValidationError without stack trace
-            elif isinstance(exc_value, ValidationError):
-                self.error("", exc_info=(exc_type, exc_value, exc_traceback))
-            else:
-                self.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
-
-        sys.excepthook = handle_exception
-        threading.excepthook = lambda args: handle_exception(
-            args.exc_type,
-            args.exc_value or args.exc_type(),
-            args.exc_traceback,
-        )
-
-        def handle_asyncio_exception(
-            loop: asyncio.AbstractEventLoop, context: dict[str, Any]
-        ) -> None:
-            if (exc := context.get("exception")) is not None:
-                handle_exception(type(exc), exc, exc.__traceback__)
-            else:
-                self.critical(context.get("message", "Uncaught asyncio exception"))
-
-        try:
-            asyncio.get_running_loop().set_exception_handler(handle_asyncio_exception)
-        except RuntimeError:
-            pass
-
-        orig_new_event_loop = asyncio.new_event_loop
-
-        def patched_new_event_loop() -> asyncio.AbstractEventLoop:
-            loop = orig_new_event_loop()
-            loop.set_exception_handler(handle_asyncio_exception)
-            return loop
-
-        asyncio.new_event_loop = patched_new_event_loop

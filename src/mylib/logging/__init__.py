@@ -14,7 +14,6 @@ _log = Logger(__package__ or __name__)
 def get_logger(
     level: LogLevel = "DEBUG",
     *,
-    log_uncaught_exceptions: bool = True,
     color: bool | None = None,
     json_logs: bool | None = None,
     indent_size: int = 4,
@@ -26,7 +25,6 @@ def get_logger(
 
     _log._configure(
         level=level,
-        log_uncaught_exceptions=log_uncaught_exceptions,
         color=color,
         json_logs=json_logs,
         indent_size=indent_size,
