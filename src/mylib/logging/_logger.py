@@ -22,7 +22,7 @@ from rich.console import Console
 from rich.pretty import Pretty, pretty_repr
 
 from ..formatting import surround
-from ..inspect import inspect_call
+from ..inspect import get_callarg_sources, get_caller_lineinfo
 from ..pydantic import format_json
 from ._progress_bar import (
     _ProgressBar,
@@ -199,12 +199,8 @@ class Logger(logging.Logger, logging.Formatter):
 
     def inspect(self, *args: Any) -> Any:
         if self.isEnabledFor(logging.DEBUG):
-            caller, names = inspect_call(len(args), skip_frames=1)
-            location = (
-                _format_location(caller.f_code.co_filename, caller.f_lineno)
-                if caller is not None
-                else "<unknown>:0"
-            )
+            location = get_caller_lineinfo() or "<unknown>:0"
+            names = get_callarg_sources(len(args))
 
             if self._json_logs:
                 self.debug(
