@@ -25,11 +25,46 @@ def _curr_frame(steps_back: int) -> FrameType | None:
 
 
 type _CodePosition = tuple[
-    int | None,  # line
-    int | None,  # end_line
-    int | None,  # col
-    int | None,  # end_col
+    int | None,  # lineno
+    int | None,  # end_lineno
+    int | None,  # col_offset
+    int | None,  # end_col_offset
 ]
+
+
+def _is_literal(node: ast.expr) -> bool:
+    return (
+        # plain constants (42, "hi", None, True)
+        isinstance(node, ast.Constant)
+        # signed numeric literals (-1, +1, ~0)
+        or (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert))
+            and isinstance(node.operand, ast.Constant)
+        )
+    )
+
+
+def _locate_call(code: CodeType, lasti: int) -> tuple[str, ast.Call] | None:
+    if lasti < 0:
+        return None
+
+    # get code positions from the caller's parent function/module
+    # (f_code is the compiled CodeType for the frame's parent function/module)
+    positions = _cached_positions(code)
+    # locate the code position of the currently executing instruction
+    # (f_lasti is the byte offset for the positions, and CPython instructions are 2 bytes each)
+    idx = lasti // 2
+    if idx >= len(positions):
+        return None
+
+    parsed = _cached_source_and_ast(code.co_filename)
+    if parsed is None:
+        return None
+
+    source, tree = parsed
+    node = _cached_call_node(tree, positions[idx])
+    return (source, node) if node is not None else None
 
 
 # region cached helpers
@@ -39,10 +74,11 @@ type _CodePosition = tuple[
 
 
 @lru_cache(maxsize=64)
-def _cached_ast(filename: str) -> ast.Module | None:
+def _cached_source_and_ast(filename: str) -> tuple[str, ast.Module] | None:
     try:
-        return ast.parse(Path(filename).read_bytes(), filename=filename)
-    except OSError, SyntaxError:
+        source = Path(filename).read_text(encoding="utf-8")
+        return source, ast.parse(source, filename=filename)
+    except OSError, SyntaxError, UnicodeDecodeError:
         return None
 
 
@@ -53,29 +89,35 @@ def _cached_positions(code: CodeType) -> tuple[_CodePosition, ...]:
 
 @lru_cache(maxsize=256)
 def _cached_call_node(tree: ast.Module, position: _CodePosition) -> ast.Call | None:
-    line, end_line, col, end_col = position
-    if line is None:
+    line, end_line, _, end_col = position
+    # required to locate an ast.CALL:
+    if (
+        # required for effective pruning
+        line is None
+        or end_line is None
+        # required to uniquely locate an ast.CALL
+        or end_col is None
+    ):
         return None
-    target_end = end_line or line
 
     def dfs(node: ast.AST) -> ast.Call | None:
-        # Nodes without lineno (e.g. `ast.Module`, `Load()` in `x`, `Add()` in `x + 1`) default to (-1, target_end) so they aren't skipped
+        # Container nodes like `ast.Module` lack `lineno`/`end_lineno`;
+        # fall back to (-1, sys.maxsize) as unbounded sentinel bounds so they aren't pruned
         node_line: int = getattr(node, "lineno", -1)
-        node_end_line: int = getattr(node, "end_lineno", None) or target_end
-        # if node does not overlap with position
-        if node_line > target_end or node_end_line < line:
+        node_end_line: int = getattr(node, "end_lineno", sys.maxsize)
+        # prune if node does not overlap with position
+        if node_line > end_line or node_end_line < line:
             return None
 
-        # Match the ast.Call node ending at the active CALL bytecode span.
-        # Note: For method calls (`obj.method(x)`), CPython sets `col` to `method`,
-        # while `ast.Call.col_offset` starts at `obj`. Checking `end_lineno` and
-        # `end_col_offset` (plus `col_offset <= col`) uniquely identifies the call
-        # since every Python call expression ends with its own closing `)`.
+        # Match the `ast.Call` whose closing `)` terminates at the active `CALL` instruction:
+        #   obj.method(x, y)
+        #   ^              ^
+        #   |              +-- `ast.Call.end_col_offset` is at closing `)` (`== end_col`)
+        #   +----------------- `ast.Call.lineno` starts at or before `position.lineno` (`<= line`)
         if (
             isinstance(node, ast.Call)
             and node.lineno <= line
             and node.end_lineno == end_line
-            and (col is None or node.col_offset <= col)
             and node.end_col_offset == end_col
         ):
             return node
@@ -88,68 +130,75 @@ def _cached_call_node(tree: ast.Module, position: _CodePosition) -> ast.Call | N
     return dfs(tree)
 
 
+@lru_cache(maxsize=256)
+def _cached_caller_source(code: CodeType, lasti: int) -> str | None:
+    located = _locate_call(code, lasti)
+    if located is None:
+        return None
+
+    source, node = located
+    return ast.get_source_segment(source, node)
+
+
+@lru_cache(maxsize=256)
+def _cached_callarg_sources(code: CodeType, lasti: int, num_args: int) -> tuple[str | None, ...]:
+    located = _locate_call(code, lasti)
+    if located is None:
+        return (None,) * num_args
+
+    source, node = located
+    if (
+        len(node.args) != num_args
+        or node.keywords
+        # fn(*args) should return None because source is not well-defined when args has multiple elements
+        or any(isinstance(arg, ast.Starred) for arg in node.args)
+    ):
+        return (None,) * num_args
+
+    return tuple(
+        None if _is_literal(arg) else ast.get_source_segment(source, arg) for arg in node.args
+    )
+
+
 # endregion
 
 
-def _locate_call_node(frame: FrameType | None) -> ast.Call | None:
-    if frame is None:
-        return None
-
-    # get code positions from the caller's parent function/module
-    # (f_code is the compiled CodeType for the frame's parent function/module)
-    positions = _cached_positions(frame.f_code)
-    # locate the code position of the currently executing instruction
-    # (f_lasti is the byte offset for the positions, and CPython instructions are 2 bytes each)
-    idx = frame.f_lasti // 2
-    if idx < 0 or idx >= len(positions):
-        return None
-
-    tree = _cached_ast(frame.f_code.co_filename)
-    if tree is None:
-        return None
-
-    return _cached_call_node(tree, positions[idx])
-
-
 def get_caller_lineinfo(
-    extra_frames: int = 0,
     *,
+    extra_frames: int = 0,
     cwd: Path | None = None,
 ) -> str | None:
     frame = _curr_frame(extra_frames + 3)
     if frame is None:
         return None
 
-    cwd = cwd or Path.cwd()
+    cwd = (cwd or Path.cwd()).resolve()
+
     path = Path(frame.f_code.co_filename)
+    if not path.is_absolute():
+        path = cwd / path
 
     return f"{path.relative_to(cwd) if path.is_relative_to(cwd) else path.name}:{frame.f_lineno}"
 
 
-def get_caller_source(extra_frames: int = 0) -> str | None:
+def get_caller_source(
+    *,
+    extra_frames: int = 0,
+) -> str | None:
     frame = _curr_frame(extra_frames + 3)
-    node = _locate_call_node(frame)
-
-    return ast.unparse(node) if node is not None else None
+    return _cached_caller_source(frame.f_code, frame.f_lasti) if frame is not None else None
 
 
 def get_callarg_sources(
-    num_args: int,
     *,
+    num_args: int,
     extra_frames: int = 0,
 ) -> tuple[str | None, ...]:
     if not num_args:
         return ()
 
     frame = _curr_frame(extra_frames + 3)
-    node = _locate_call_node(frame)
-
-    if node is None or len(node.args) != num_args:
+    if frame is None:
         return (None,) * num_args
 
-    return tuple(
-        None
-        if isinstance(arg, ast.Constant)  # no arg names for constants like 123, "hello", None
-        else ast.unparse(arg)  # reconstruct source text for variables and expressions
-        for arg in node.args
-    )
+    return _cached_callarg_sources(frame.f_code, frame.f_lasti, num_args)

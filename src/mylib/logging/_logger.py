@@ -170,7 +170,7 @@ class Logger(logging.Logger, logging.Formatter):
     @overload
     def inspect(self) -> None: ...
     @overload
-    def inspect[T1](self, arg1: T1, /) -> T1: ...
+    def inspect[T](self, arg1: T, /) -> T: ...
     @overload
     def inspect[T1, T2](self, arg1: T1, arg2: T2, /) -> tuple[T1, T2]: ...
     @overload
@@ -182,16 +182,16 @@ class Logger(logging.Logger, logging.Formatter):
     @overload
     def inspect[T1, T2, T3, T4, T5, T6](self, arg1: T1, arg2: T2, arg3: T3, arg4: T4, arg5: T5, arg6: T6, /) -> tuple[T1, T2, T3, T4, T5, T6]: ...
     @overload
-    def inspect(self, arg1: Any, arg2: Any, /, *args: Any) -> tuple[Any, ...]: ...
+    def inspect(self, arg1: object, arg2: object, /, *args: object) -> tuple[object, ...]: ...
     # fmt: on
 
     def inspect(self, *args: Any) -> Any:
         if self.isEnabledFor(logging.DEBUG):
             location = get_caller_lineinfo() or "<unknown>:0"
-            names = get_callarg_sources(len(args))
+            names = get_callarg_sources(num_args=len(args))
 
             if self._json_logs:
-                entries: dict[str, Any] = {}
+                entries: dict[str, object] = {}
                 for i, (name, val) in enumerate(zip(names, args, strict=True), start=1):
                     key = name or f"arg{i}"
                     entries[key if key not in entries else f"{key}#{i}"] = val
@@ -204,7 +204,7 @@ class Logger(logging.Logger, logging.Formatter):
                     f"{
                         indent_lines(
                             (
-                                f'{surround(self._styler(name, "cyan"), "", ": ")}'
+                                f'{f"{self._styler(name, 'cyan')}: " if name else ""}'
                                 f'{self._pretty(val)}'
                                 for name, val in zip(names, args, strict=True)
                             ),
