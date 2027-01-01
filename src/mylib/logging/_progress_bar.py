@@ -6,7 +6,9 @@ import time
 from datetime import datetime
 from typing import Any, ClassVar, Literal, Self
 
-from .ansi import ANSI
+from mylib.formatting import truncate
+
+from ._ansi import ANSI
 
 _BLOCKS = " ▏▎▍▌▋▊▉█"
 
@@ -18,20 +20,16 @@ class _ProgressBar:
     _active: ClassVar[list[_ProgressBar]] = []
     _lock: ClassVar = threading.RLock()
 
+    # fmt: off
     def __init__(
         self,
         *,
-        desc: str | None = None,
-        total: float | None = None,
-        initial: float = 0,
-        unit: _ProgressUnit = "it",
-        scale: _ProgressScaleMode | None = None,
-        smoothing: float = 0.3,
-        mininterval: float = 0.05,
-        color: bool = False,
-        keep: bool = True,
-        disable: bool = False,
+        desc: str | None = None,    total: float | None = None,         initial: float = 0,
+        unit: _ProgressUnit = "it", scale: _ProgressScaleMode | None = None,
+        smoothing: float = 0.3,     mininterval: float = 0.05,
+        color: bool = False,        keep: bool = True,                  disable: bool = False,
     ) -> None:
+    # fmt: on
         self.desc = desc or ""
         self.total = total
         self.initial = initial
@@ -70,14 +68,12 @@ class _ProgressBar:
 
     @classmethod
     def _erase_at(cls, pos: int) -> None:
-        # Move cursor up to `pos`, clear line, and return cursor to bottom bar
         offset = len(cls._active) - 1 - pos
-        if offset > 0:
-            sys.stderr.write(
-                f"{ANSI.cursor_up(offset)}{ANSI.CLEAR_LINE}{ANSI.cursor_down(offset)}\r"
-            )
-        else:
-            sys.stderr.write(ANSI.CLEAR_LINE)
+
+        sys.stderr.write(
+            f"{ANSI.cursor_up(offset)}{ANSI.CLEAR_LINE}{ANSI.cursor_down(offset)}\r"
+        )
+
 
     def __exit__(self, *_: object) -> None:
         if self.disable:
@@ -85,37 +81,44 @@ class _ProgressBar:
 
         with self._lock:
             if self in self._active:
+                idx = self._active.index(self)
+
                 if self.keep:
                     self._render()
+
+                    # Remove this bar and shift any lower nested bars up by one row
+                    self._active.pop(idx)
+                    for i in range(idx, len(self._active)):
+                        self._active[i]._pos = i
+                        self._active[i]._render()
+
+                    if idx == len(self._active):
+                        sys.stderr.write("\n")
                 else:
-                    self._erase_at(self._pos)
+                    # Cursor sits at old bottom row (len - 1); clear it if other bars remain
+                    self._erase_at(idx)
+                    self._active.pop(idx)
+                    if self._active:
+                        sys.stderr.write(f"{ANSI.CLEAR_LINE}{ANSI.cursor_up(1)}\r")
+                        for i in range(idx, len(self._active)):
+                            self._active[i]._pos = i
+                            self._active[i]._render()
 
-                # Remove this bar and shift any lower nested bars up by one row
-                idx = self._active.index(self)
-                self._active.pop(idx)
-                for i in range(idx, len(self._active)):
-                    self._active[i]._pos = i
-                    self._active[i]._render()
-
-                # Erase the orphaned bottom row when keep=False, or advance cursor below kept bottom bar
-                if not self.keep and self._active:
-                    self._erase_at(len(self._active))
-                elif self.keep and idx == len(self._active):
-                    sys.stderr.write("\n")
                 sys.stderr.flush()
 
     def reset(self, total: float | None = None, *, initial: float = 0) -> None:
-        if total is not None:
-            self.total = total
-        self.initial = initial
-        self._curr_iter = initial
-        self._prev_iter = initial
-        self._miniters = 1
-        self._ema_rate = None
-        self._start_t = time.monotonic()
-        self._prev_t = 0.0
-        if not self.disable:
-            self._render()
+        with self._lock:
+            if total is not None:
+                self.total = total
+            self.initial = initial
+            self._curr_iter = initial
+            self._prev_iter = initial
+            self._miniters = 1
+            self._ema_rate = None
+            self._start_t = time.monotonic()
+            self._prev_t = 0.0
+            if not self.disable:
+                self._render()
 
     def set_description(self, desc: str | None = None) -> None:
         self.desc = desc or ""
@@ -231,13 +234,14 @@ class _ProgressBar:
         else:
             body = f"{desc_part}{fmt_n}{self.unit} [{elapsed_str}, {fmt_rate}{postfix_part}]"
 
-        max_body = max(width - self._visible_len(prefix) - 1, 10)
-        if len(body) > max_body:
-            body = body[: max_body - 1] + "…"
+        body = truncate(body, max(width - self._visible_len(prefix) - 1, 10))
         return f"{prefix}{self._styler(body, dim=True)}"
 
     def _render(self) -> None:
         with self._lock:
+            if self not in self._active:
+                return
+
             self._prev_t = time.monotonic()
             self._prev_iter = self._curr_iter
 

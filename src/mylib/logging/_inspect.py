@@ -1,5 +1,5 @@
 import ast
-import inspect
+import sys
 from functools import lru_cache
 from pathlib import Path
 from types import CodeType, FrameType
@@ -11,21 +11,28 @@ __all__ = [
 ]
 
 
-def _curr_frame(skip_frames: int) -> FrameType | None:
+def _curr_frame(steps_back: int) -> FrameType | None:
     # Frame stack layout:
     #
-    # |  [_curr_frame]            <- (STARTS HERE)  inspect.currentframe()
-    # |  [helper of _curr_frame]  <-                skip_frames=1 (e.g. get_caller_xxx)
-    # |  [wrapper of helper]      <-                skip_frames=2 (e.g. log.inspect() calling get_caller_xxx())
-    # v  [caller of wrapper]      <-                skip_frames=3 (e.g. main() calling log.inspect())
+    # |  [_curr_frame]            <- (STARTS HERE)  sys._getframe(0)
+    # |  [helper of _curr_frame]  <-                sys._getframe(1) (e.g. get_caller_xxx)
+    # |  [wrapper of helper]      <-                sys._getframe(2) (e.g. log.inspect() calling get_caller_xxx())
+    # v  [caller of wrapper]      <-                sys._getframe(3) (e.g. main() calling log.inspect())
+    try:
+        return sys._getframe(steps_back)
+    except ValueError:
+        return None
 
-    frame = inspect.currentframe()
 
-    for _ in range(skip_frames):
-        frame = frame.f_back if frame else frame
+type _CodePosition = tuple[
+    int | None,  # line
+    int | None,  # end_line
+    int | None,  # col
+    int | None,  # end_col
+]
 
-    return frame
 
+# region cached helpers
 
 # DON'T cache by FrameType as it holds references to all locals and globals,
 # and actually each `_curr_frame` call creates a new FrameType so it never hits cache
@@ -39,27 +46,19 @@ def _cached_ast(filename: str) -> ast.Module | None:
         return None
 
 
-type CodePosition = tuple[
-    int | None,  # line
-    int | None,  # end_line
-    int | None,  # col
-    int | None,  # end_col
-]
-
-
 @lru_cache(maxsize=256)  # cache by CodeType, i.e. the surrounding function/module
-def _cached_positions(code: CodeType) -> tuple[CodePosition, ...]:
+def _cached_positions(code: CodeType) -> tuple[_CodePosition, ...]:
     return tuple(code.co_positions())
 
 
 @lru_cache(maxsize=256)
-def _cached_call_node(tree: ast.Module, position: CodePosition) -> ast.Call | None:
+def _cached_call_node(tree: ast.Module, position: _CodePosition) -> ast.Call | None:
     line, end_line, col, end_col = position
     if line is None:
         return None
     target_end = end_line or line
 
-    def search(node: ast.AST) -> ast.Call | None:
+    def dfs(node: ast.AST) -> ast.Call | None:
         # Nodes without lineno (e.g. `ast.Module`, `Load()` in `x`, `Add()` in `x + 1`) default to (-1, target_end) so they aren't skipped
         node_line: int = getattr(node, "lineno", -1)
         node_end_line: int = getattr(node, "end_lineno", None) or target_end
@@ -82,11 +81,14 @@ def _cached_call_node(tree: ast.Module, position: CodePosition) -> ast.Call | No
             return node
 
         for child in ast.iter_child_nodes(node):
-            if found := search(child):
+            if found := dfs(child):
                 return found
         return None
 
-    return search(tree)
+    return dfs(tree)
+
+
+# endregion
 
 
 def _locate_call_node(frame: FrameType | None) -> ast.Call | None:

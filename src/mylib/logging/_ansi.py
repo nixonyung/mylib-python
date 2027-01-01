@@ -1,15 +1,18 @@
 import re
 from typing import Literal
 
-from devtools import sformat
-from devtools.ansi import Style
-
 type _Color = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
 
-# the standard ECMA-48 CSI pattern
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-
-_COLOR_CODES: dict[_Color, int] = {
+_SGR_CODES: dict[str, int] = {
+    # text attributes
+    "bold": 1,
+    "dim": 2,
+    "italic": 3,
+    "underline": 4,
+    "blink": 5,
+    "reverse": 7,
+    "strike_through": 9,
+    # foreground colors
     "black": 30,
     "red": 31,
     "green": 32,
@@ -20,10 +23,16 @@ _COLOR_CODES: dict[_Color, int] = {
     "white": 37,
 }
 
+_RESET = "\x1b[0m"
+
+# Standard ECMA-48 CSI pattern:
+# <ESC> <[> <parameter bytes (0x30-0x3F)> <intermediate bytes (0x20-0x2F)> <final byte (0x40-0x7E)>
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
 
 class ANSI:
     CLEAR_LINE = "\r\x1b[K"
-    CLEAR_DOWN = "\r\x1b[J"
+    CLEAR_BELOW = "\r\x1b[J"
 
     type Color = _Color
 
@@ -40,6 +49,8 @@ class ANSI:
         return _ANSI_RE.sub("", value)
 
     class Styler:
+        __slots__ = ("enabled",)
+
         def __init__(self, enabled: bool = True) -> None:
             self.enabled = enabled
 
@@ -57,17 +68,18 @@ class ANSI:
                 return text or ""
 
             flags = (
-                (bold, sformat.bold),
-                (dim, sformat.dim),
-                (italic, sformat.italic),
-                (underline, sformat.underline),
-                (blink, sformat.blink),
-                (reverse, sformat.reverse),
-                (strike_through, sformat.strike_through),
+                (bold, _SGR_CODES["bold"]),
+                (dim, _SGR_CODES["dim"]),
+                (italic, _SGR_CODES["italic"]),
+                (underline, _SGR_CODES["underline"]),
+                (blink, _SGR_CODES["blink"]),
+                (reverse, _SGR_CODES["reverse"]),
+                (strike_through, _SGR_CODES["strike_through"]),
             )
 
-            styles: list[Style | int | str] = [code for active, code in flags if active]
+            codes: list[int] = [code for flag, code in flags if flag]
             if color is not None:
-                styles.append(_COLOR_CODES[color] + (60 if bright else 0))
+                # map to bright foreground colors at 90-97
+                codes.append(_SGR_CODES[color] + (60 if bright else 0))
 
-            return sformat(text, *styles, apply=True) if styles else text
+            return f"\x1b[{';'.join(str(c) for c in codes)}m{text}{_RESET}" if codes else text

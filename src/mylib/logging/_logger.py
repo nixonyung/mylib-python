@@ -4,7 +4,6 @@ import logging
 import os
 import site
 import sys
-import textwrap
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -15,25 +14,25 @@ from collections.abc import (
 )
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from typing import Any, Literal, TypedDict, Unpack, cast, overload, override
+from typing import Any, Literal, TypedDict, Unpack, overload, override
 
 import rich.traceback
 from rich.console import Console
 from rich.pretty import Pretty, pretty_repr
 
-from ..formatting import surround
-from ..inspect import get_callarg_sources, get_caller_lineinfo
+from ..formatting import indent_lines, surround
 from ..pydantic import format_json
+from ._ansi import ANSI
+from ._inspect import get_callarg_sources, get_caller_lineinfo
 from ._progress_bar import (
     _ProgressBar,
     _ProgressScaleMode,
     _ProgressUnit,
 )
-from .ansi import ANSI
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
-_LEVEL_COLORS: dict[LogLevel, ANSI.Color] = {
+_LEVEL_COLORS: dict[str, ANSI.Color] = {
     "DEBUG": "cyan",
     "INFO": "green",
     "WARNING": "yellow",
@@ -46,21 +45,11 @@ _STANDARD_RECORD_KEYS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).
 }
 
 
-def _format_location(filename: str, lineno: int) -> str:
-    try:
-        rel = os.path.relpath(filename)
-        display = os.path.basename(filename) if rel.startswith("..") else rel
-    except ValueError:
-        display = os.path.basename(filename)
-    return f"{display}:{lineno}"
-
-
 class Logger(logging.Logger, logging.Formatter):
     _color: bool
     _json_logs: bool
     _indent_size: int
     _width: int
-    _console: Console
     _styler: ANSI.Styler
 
     def __init__(self, name: str) -> None:
@@ -86,11 +75,6 @@ class Logger(logging.Logger, logging.Formatter):
         self._json_logs = json_logs
         self._indent_size = indent_size
         self._width = max(20, width - indent_size)
-        self._console = Console(
-            file=io.StringIO(),
-            width=self._width,
-            force_terminal=True,
-        )
         self._styler = ANSI.Styler(enabled=color)
 
         self.disabled = False
@@ -109,7 +93,7 @@ class Logger(logging.Logger, logging.Formatter):
                 # Wipe all active bars from top to bottom before emitting log record
                 if n > 1:
                     sys.stderr.write(ANSI.cursor_up(n - 1))
-                sys.stderr.write(ANSI.CLEAR_DOWN)
+                sys.stderr.write(ANSI.CLEAR_BELOW)
                 sys.stderr.flush()
 
             try:
@@ -128,10 +112,14 @@ class Logger(logging.Logger, logging.Formatter):
     def _pretty(self, value: object) -> str:
         if not self._color:
             return pretty_repr(value, indent_size=self._indent_size, max_width=self._width)
-        renderable = Pretty(value, indent_size=self._indent_size)
-        with self._console.capture() as capture:
-            self._console.print(renderable, end="")
-        return capture.get()
+
+        # use independent Console to ensure thread-safety
+        buf = io.StringIO()
+        Console(file=buf, width=self._width, force_terminal=True).print(
+            Pretty(value, indent_size=self._indent_size),
+            end="",
+        )
+        return buf.getvalue()
 
     @override
     def format(self, record: logging.LogRecord) -> str:
@@ -159,7 +147,7 @@ class Logger(logging.Logger, logging.Formatter):
                     surround(
                         self._styler(
                             record.levelname,
-                            _LEVEL_COLORS.get(cast(LogLevel, record.levelname)),
+                            _LEVEL_COLORS.get(record.levelname),
                             bold=True,
                         ),
                         ' [',
@@ -203,26 +191,24 @@ class Logger(logging.Logger, logging.Formatter):
             names = get_callarg_sources(len(args))
 
             if self._json_logs:
-                self.debug(
-                    location,
-                    extra={
-                        "inspect": {
-                            name or f"arg{i}": val
-                            for i, (name, val) in enumerate(zip(names, args, strict=True), start=1)
-                        }
-                    },
-                )
+                entries: dict[str, Any] = {}
+                for i, (name, val) in enumerate(zip(names, args, strict=True), start=1):
+                    key = name or f"arg{i}"
+                    entries[key if key not in entries else f"{key}#{i}"] = val
+
+                self.debug(location, extra={"inspect": entries})
             else:
                 header = self._styler(location, dim=True)
                 self.debug(
-                    f"{header}\n{
-                        textwrap.indent(
-                            '\n'.join(
+                    f"{header}\n"
+                    f"{
+                        indent_lines(
+                            (
                                 f'{surround(self._styler(name, "cyan"), "", ": ")}'
                                 f'{self._pretty(val)}'
                                 for name, val in zip(names, args, strict=True)
                             ),
-                            ' ' * self._indent_size,
+                            self._indent_size,
                         )
                     }"
                     if args
@@ -320,7 +306,7 @@ class Logger(logging.Logger, logging.Formatter):
     @overload
     async def gather[T1, T2, T3, T4, T5, T6](self, coro1: Awaitable[T1], coro2: Awaitable[T2], coro3: Awaitable[T3], coro4: Awaitable[T4], coro5: Awaitable[T5], coro6: Awaitable[T6], /, *, progress_desc: str | None = None) -> tuple[T1, T2, T3, T4, T5, T6]: ...
     @overload
-    async def gather[T](self, *coros: Awaitable[T], progress_desc: str | None = None) -> list[T]: ...
+    async def gather[T](self, *coros: Awaitable[T], progress_desc: str | None = None) -> tuple[T, ...] | list[T]: ...
     # fmt: on
 
     async def gather[T](
@@ -342,7 +328,7 @@ class Logger(logging.Logger, logging.Formatter):
                     return await coro
                 finally:
                     if pbar is not None:
-                        pbar.update(1)
+                        pbar.update()
 
             async with asyncio.TaskGroup() as tg:
                 tasks = [tg.create_task(run(c)) for c in coros]
