@@ -3,24 +3,15 @@ from typing import Literal
 
 type _Color = Literal["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
 
-_SGR_CODES: dict[str, int] = {
-    # text attributes
-    "bold": 1,
-    "dim": 2,
-    "italic": 3,
-    "underline": 4,
-    "blink": 5,
-    "reverse": 7,
-    "strike_through": 9,
-    # foreground colors
-    "black": 30,
-    "red": 31,
-    "green": 32,
-    "yellow": 33,
-    "blue": 34,
-    "magenta": 35,
-    "cyan": 36,
-    "white": 37,
+_COLOR_CODES: dict[_Color, tuple[str, str]] = {
+    "black": ("30", "90"),
+    "red": ("31", "91"),
+    "green": ("32", "92"),
+    "yellow": ("33", "93"),
+    "blue": ("34", "94"),
+    "magenta": ("35", "95"),
+    "cyan": ("36", "96"),
+    "white": ("37", "97"),
 }
 
 _RESET = "\x1b[0m"
@@ -67,19 +58,23 @@ class ANSI:
             if not self.enabled or not text:
                 return text or ""
 
-            flags = (
-                (bold, _SGR_CODES["bold"]),
-                (dim, _SGR_CODES["dim"]),
-                (italic, _SGR_CODES["italic"]),
-                (underline, _SGR_CODES["underline"]),
-                (blink, _SGR_CODES["blink"]),
-                (reverse, _SGR_CODES["reverse"]),
-                (strike_through, _SGR_CODES["strike_through"]),
-            )
-
-            codes: list[int] = [code for flag, code in flags if flag]
+            codes: list[str] = []
+            if bold:
+                codes.append("1")
+            if dim:
+                codes.append("2")
+            if italic:
+                codes.append("3")
+            if underline:
+                codes.append("4")
+            if blink:
+                codes.append("5")
+            if reverse:
+                codes.append("7")
+            if strike_through:
+                codes.append("9")
             if color is not None:
-                # map to bright foreground colors at 90-97
-                codes.append(_SGR_CODES[color] + (60 if bright else 0))
+                codes.append(_COLOR_CODES[color][bright])
 
-            return f"\x1b[{';'.join(str(c) for c in codes)}m{text}{_RESET}" if codes else text
+
+            return f"\x1b[{';'.join(codes)}m{text}{_RESET}" if codes else text
